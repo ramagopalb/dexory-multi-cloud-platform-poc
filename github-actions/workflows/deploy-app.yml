@@ -1,0 +1,191 @@
+name: Deploy Application to Multi-Cloud Kubernetes
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Deployment environment (dev, staging, prod)'
+        required: true
+        type: string
+      cloud_provider:
+        description: 'Target cloud provider'
+        required: true
+        type: choice
+        options:
+          - aws
+          - azure
+          - gcp
+      app_name:
+        description: 'Application name'
+        required: true
+        type: string
+      image_tag:
+        description: 'Container image tag'
+        required: true
+        type: string
+    secrets:
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
+        required: false
+      AZURE_CREDENTIALS:
+        required: false
+      GCP_SA_KEY:
+        required: false
+
+jobs:
+  validate:
+    name: Validate Kubernetes Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'v1.28.0'
+
+      - name: Validate manifests with kubeval
+        run: |
+          wget https://github.com/instrumenta/kubeval/releases/latest/download/kubeval-linux-amd64.tar.gz
+          tar xf kubeval-linux-amd64.tar.gz
+          ./kubeval kubernetes/base/*.yaml
+
+      - name: Lint with kustomize
+        run: |
+          kubectl kustomize kubernetes/overlays/${{ inputs.environment }} > /tmp/manifests.yaml
+          cat /tmp/manifests.yaml
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'config'
+          scan-ref: 'kubernetes/'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  deploy-aws:
+    name: Deploy to AWS EKS
+    if: inputs.cloud_provider == 'aws'
+    needs: [validate, security-scan]
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Update kubeconfig for EKS
+        run: |
+          aws eks update-kubeconfig --name dexory-${{ inputs.environment }} --region us-east-1
+
+      - name: Deploy with Kustomize
+        run: |
+          kubectl kustomize kubernetes/overlays/${{ inputs.environment }} | \
+            sed "s|IMAGE_TAG|${{ inputs.image_tag }}|g" | \
+            kubectl apply -f -
+
+      - name: Wait for deployment rollout
+        run: |
+          kubectl rollout status deployment/${{ inputs.app_name }} -n default --timeout=5m
+
+      - name: Verify deployment health
+        run: |
+          kubectl get pods -n default -l app=${{ inputs.app_name }}
+          kubectl describe deployment/${{ inputs.app_name }} -n default
+
+  deploy-azure:
+    name: Deploy to Azure AKS
+    if: inputs.cloud_provider == 'azure'
+    needs: [validate, security-scan]
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Azure login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Set AKS context
+        uses: azure/aks-set-context@v3
+        with:
+          resource-group: dexory-${{ inputs.environment }}
+          cluster-name: dexory-${{ inputs.environment }}-aks
+
+      - name: Deploy with Kustomize
+        run: |
+          kubectl kustomize kubernetes/overlays/${{ inputs.environment }} | \
+            sed "s|IMAGE_TAG|${{ inputs.image_tag }}|g" | \
+            kubectl apply -f -
+
+      - name: Wait for deployment rollout
+        run: |
+          kubectl rollout status deployment/${{ inputs.app_name }} -n default --timeout=5m
+
+  deploy-gcp:
+    name: Deploy to GCP GKE
+    if: inputs.cloud_provider == 'gcp'
+    needs: [validate, security-scan]
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v1
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v1
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials dexory-${{ inputs.environment }} \
+            --region us-central1 \
+            --project dexory-platform
+
+      - name: Deploy with Kustomize
+        run: |
+          kubectl kustomize kubernetes/overlays/${{ inputs.environment }} | \
+            sed "s|IMAGE_TAG|${{ inputs.image_tag }}|g" | \
+            kubectl apply -f -
+
+      - name: Wait for deployment rollout
+        run: |
+          kubectl rollout status deployment/${{ inputs.app_name }} -n default --timeout=5m
+
+  notify:
+    name: Notify Deployment Status
+    needs: [deploy-aws, deploy-azure, deploy-gcp]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send notification
+        run: |
+          echo "Deployment to ${{ inputs.cloud_provider }} (${{ inputs.environment }}) completed"
+          echo "Status: ${{ job.status }}"
